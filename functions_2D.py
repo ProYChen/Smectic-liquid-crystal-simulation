@@ -24,12 +24,10 @@ def conv2d_same(rho, kernel_2d):
 
     rho_padded = jnp.pad(rho, [(pad_h, pad_h), (pad_w, pad_w)], mode='edge')
 
-    # Flip for convolution
-    kernel_flipped = jnp.flip(kernel_2d, axis=(0, 1))
 
     # Reshape for lax.conv: (1, H, W, 1)
     rho_input = rho_padded[jnp.newaxis, ..., jnp.newaxis]
-    kernel_input = kernel_flipped[..., jnp.newaxis, jnp.newaxis]  # (kh, kw, 1, 1)
+    kernel_input = kernel_2d[..., jnp.newaxis, jnp.newaxis]  # (kh, kw, 1, 1)
 
     convolved = jax.lax.conv_general_dilated(
         rho_input,
@@ -52,8 +50,8 @@ def hessian_2D_4th_order(rho, dx):
         [-1, 8, 0, -8, 1]
     ]) / (144 * dx**2)
 
-    d2x = conv2d_same(rho, d2_kernel_1d.reshape(1, -1))  # (1, 5)
-    d2y = conv2d_same(rho, d2_kernel_1d.reshape(-1, 1))  # (5, 1)
+    d2x = conv2d_same(rho, d2_kernel_1d.reshape(-1, 1))  # (5, 1)
+    d2y = conv2d_same(rho, d2_kernel_1d.reshape(1, -1))  # (1, 5)
     dxy = conv2d_same(rho, dxy_kernel)                  # (5, 5)
 
     hess = jnp.zeros(rho.shape + (2, 2))
@@ -62,6 +60,7 @@ def hessian_2D_4th_order(rho, dx):
     hess = hess.at[..., 0, 1].set(dxy)
     hess = hess.at[..., 1, 0].set(dxy)
     return hess
+
 
 def Q0(n, S0):
     n = jnp.array(n)
@@ -73,6 +72,51 @@ def update_Q_with_rho_jax_2D(Q, rho):
     # Broadcast rho to shape (Nx,Ny,1,1)
     rho_expanded = rho[..., None, None]
     return rho_expanded * (Q + I)
+
+
+def compute_gradient_Q_2D_jax_4th(Q, dx):
+    """
+    Compute ∂_k Q_ij using 4th-order finite differences on a 2D grid.
+
+    Parameters:
+        Q: jnp.ndarray of shape (Nx, Ny, 2, 2)
+        dx: float, spatial resolution
+
+    Returns:
+        grad_Q: jnp.ndarray of shape (Nx, Ny, 2, 2, 2)
+                grad_Q[..., i, j, k] = ∂_k Q_ij
+    """
+
+    def grad_axis(arr, axis):
+        # 4th-order central difference: f'(x) ≈ (−f(x+2) + 8f(x+1) − 8f(x−1) + f(x−2)) / (12*dx)
+        pad = [(0, 0)] * arr.ndim
+        pad[axis] = (2, 2)
+        arr_padded = jnp.pad(arr, pad, mode='edge')
+
+        rolled_m2 = jnp.roll(arr_padded, -2, axis=axis)
+        rolled_m1 = jnp.roll(arr_padded, -1, axis=axis)
+        rolled_p1 = jnp.roll(arr_padded, 1, axis=axis)
+        rolled_p2 = jnp.roll(arr_padded, 2, axis=axis)
+
+        sl = [slice(2, -2) if i == axis else slice(None) for i in range(arr.ndim)]
+        central = (-rolled_p2[tuple(sl)] + 8 * rolled_p1[tuple(sl)]
+                   - 8 * rolled_m1[tuple(sl)] + rolled_m2[tuple(sl)]) / (12 * dx)
+        return central
+
+    # Initialize gradient array
+    Nx, Ny = Q.shape[:2]
+    grad_Q = jnp.empty((Nx, Ny, 2, 2, 2))  # (Nx, Ny, i, j, k)
+
+    # Compute for each Q_ij component
+    for i in range(2):
+        for j in range(2):
+            Qij = Q[..., i, j]
+            grad_x = grad_axis(Qij, axis=0)
+            grad_y = grad_axis(Qij, axis=1)
+            grad_Q = grad_Q.at[..., i, j, 0].set(grad_x)
+            grad_Q = grad_Q.at[..., i, j, 1].set(grad_y)
+
+    return grad_Q
 
 def compute_gradient_Q_2D_jax(Q, dx):
     """
@@ -93,7 +137,7 @@ def compute_gradient_Q_2D_jax(Q, dx):
     return grad_Q
 
 def compute_nabla_Q_squared_jax_2D(Q, dx):
-    grad_Q = compute_gradient_Q_2D_jax(Q, dx)
+    grad_Q = compute_gradient_Q_2D_jax_4th(Q, dx)
     # sum over i,j,k of (∂_k Q_ij)^2
     return jnp.einsum('...ijk,...ijk->...', grad_Q, grad_Q)
 
@@ -127,7 +171,7 @@ def energy_density_bulk_2D(rho, Q, params):
     # Tensor T_ij = ∂i∂j rho + q^2 * Q_ij
     T = D2_rho + q**2 * Q_updated  # shape (Nx, Ny, 2, 2)
 
-    # Contraction T_ij * T_ij
+    # Contraction T_ij * T_ij(?) T is symmetric anyway
     T_squared = jnp.einsum('...ij,...ij->...', T, T)  # shape (Nx, Ny)
 
     # Gradient energy of Q
@@ -250,49 +294,6 @@ def compute_director_field_2D(fields):
 
     return n_field
 
-def plot_director_field_2d_rods(n_field, spacing=4, rod_length=0.8):
-    n_sub = n_field[::spacing, ::spacing]
-    Nx_sub, Ny_sub, _ = n_sub.shape
-
-    X, Y = np.meshgrid(
-        np.arange(0, Nx_sub * spacing, spacing),
-        np.arange(0, Ny_sub * spacing, spacing),
-        indexing='ij'
-    )
-
-    norms = np.linalg.norm(n_sub, axis=-1, keepdims=True) + 1e-12
-    n_normed = n_sub / norms
-
-    angles = np.arctan2(n_normed[..., 1], n_normed[..., 0])
-    angles = np.mod(angles, np.pi)
-    angles_norm = angles / np.pi
-
-    cmap = plt.cm.hsv
-    colors = cmap(angles_norm.ravel())
-
-    plt.figure(figsize=(8, 8))
-    ax = plt.gca()
-    ax.set_aspect('equal')
-
-    for (x, y, vec, color) in zip(X.ravel(), Y.ravel(), n_normed.reshape(-1, 2), colors):
-        dx = vec[0] * rod_length / 2
-        dy = vec[1] * rod_length / 2
-        ax.plot([x - dx, x + dx], [y - dy, y + dy], color=color, linewidth=2)
-
-    plt.xlabel('X')
-    plt.ylabel('Y')
-    plt.title('2D Director Field as Rods (color by angle mod 180°)')
-
-    sm = plt.cm.ScalarMappable(cmap=cmap, norm=plt.Normalize(vmin=0, vmax=1))
-    sm.set_array([])  # This fixes the error
-
-    cbar = plt.colorbar(sm, ax=ax, ticks=[0, 0.5, 1])
-    cbar.ax.set_yticklabels(['0°', '90°', '180°'])
-    cbar.set_label('Director angle mod 180°')
-
-    plt.grid(True)
-    plt.show()
-
 
 def plot_and_save_all(fields, params, spacing=4, rod_length=0.8):
     rho = np.array(fields[..., 0])
@@ -396,7 +397,6 @@ def plot_and_save_all(fields, params, spacing=4, rod_length=0.8):
     print(f"Saved figure to {filename}")
 
     plt.close()
-
 
 
 
