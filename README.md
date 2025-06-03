@@ -1,8 +1,6 @@
 # Smectic-liquid-crystal-simulation
 Simulate smectic liquid crystal in terms of density fluctuation and director field based on Xia et al., PRL (2021) and Pevnyi et al., PRE (2014).
 
-Implement with jax
+Developed under windows subsystem linux; Implement with jax and GPU (RTX 40650 Ti)
 
-Currently available on 2D
-
-3D under developing
+Note the instability of finite difference when K is small compared with B.
